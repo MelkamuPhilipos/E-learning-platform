@@ -8,8 +8,9 @@ use Middleware\AuthMiddleware;
 use Utils\{Helpers, Logger};
 
 /**
- * User Management Controller (Admin)
- * Full CRUD, role management, suspension, activity logs
+ * User Management Controller
+ * Admin CRUD, role management, suspension, activity logs.
+ * Self-service: profile update, avatar upload, account deletion.
  */
 class UserController {
 
@@ -90,7 +91,6 @@ class UserController {
         unset($user['password_hash'], $user['email_verify_token'],
               $user['password_reset_token'], $user['password_reset_expiry']);
 
-        // Additional stats
         $user['enrollments'] = $this->db->fetchAll(
             "SELECT e.*, c.title, c.thumbnail FROM enrollments e
              JOIN courses c ON c.id = e.course_id
@@ -131,7 +131,6 @@ class UserController {
             Response::validationError($v->errors());
         }
 
-        // Check email uniqueness if changing
         if ($email = $req->input('email')) {
             $email = strtolower(trim($email));
             if ($this->db->count('users', 'email = ? AND id != ?', [$email, $id]) > 0) {
@@ -165,7 +164,7 @@ class UserController {
         Response::success(null, 'User updated successfully.');
     }
 
-    // ── DELETE /api/admin/users/{id} (soft delete) ────────────────────────────
+    // ── DELETE /api/admin/users/{id}  (admin soft-delete) ─────────────────────
     public function destroy(Request $req, int $id): never {
         AuthMiddleware::requireRole(ROLE_ADMIN);
 
@@ -185,7 +184,6 @@ class UserController {
             'email'      => 'deleted_' . $id . '_' . time() . '@deleted.invalid',
         ], 'id = ?', [$id]);
 
-        // Revoke all sessions
         $this->db->update('refresh_tokens', ['revoked' => 1], 'user_id = ?', [$id]);
 
         $this->logger->info('Admin soft-deleted user', ['admin' => $admin['id'], 'user' => $id]);
@@ -233,7 +231,7 @@ class UserController {
         Response::paginated($events, $total, $page, $perPage);
     }
 
-    // ── PUT /api/users/profile (any authenticated user updates own profile) ────
+    // ── PUT /api/users/profile  (authenticated user updates own profile) ──────
     public function updateProfile(Request $req): never {
         $user = AuthMiddleware::require();
 
@@ -289,7 +287,6 @@ class UserController {
             Response::error($e->getMessage());
         }
 
-        // Delete old avatar
         $old = $this->db->fetchOne("SELECT avatar FROM users WHERE id = ?", [$user['id']]);
         if ($old['avatar']) {
             \Utils\FileUploader::delete($old['avatar']);
@@ -298,5 +295,71 @@ class UserController {
         $this->db->update('users', ['avatar' => $result['path']], 'id = ?', [$user['id']]);
 
         Response::success(['avatar_url' => $result['url']], 'Avatar updated successfully.');
+    }
+
+    // ── DELETE /api/users/account  (self-service account deletion) ────────────
+    // The user must confirm with their current password. Soft-deletes the record,
+    // anonymises PII, and revokes all sessions.
+    public function deleteAccount(Request $req): never {
+        $user = AuthMiddleware::require();
+
+        $v = Validator::make($req->all(), [
+            'password'           => 'required|string',
+            'confirmation_phrase'=> 'required|string',
+        ]);
+        if ($v->fails()) {
+            Response::validationError($v->errors());
+        }
+
+        // Require the user to type "DELETE MY ACCOUNT" to prevent accidents
+        if (strtoupper(trim($req->input('confirmation_phrase'))) !== 'DELETE MY ACCOUNT') {
+            Response::error('Please type DELETE MY ACCOUNT to confirm.', 422);
+        }
+
+        $full = $this->db->fetchOne(
+            "SELECT password_hash FROM users WHERE id = ? AND deleted_at IS NULL",
+            [$user['id']]
+        );
+        if (!$full) {
+            Response::notFound('Account not found.');
+        }
+
+        if (!Helpers::verifyPassword($req->input('password'), $full['password_hash'])) {
+            Response::error('Incorrect password.', 401);
+        }
+
+        $this->db->beginTransaction();
+        try {
+            // Soft-delete + anonymise PII
+            $this->db->update('users', [
+                'deleted_at'  => date('Y-m-d H:i:s'),
+                'is_active'   => 0,
+                'email'       => 'deleted_' . $user['id'] . '_' . time() . '@deleted.invalid',
+                'first_name'  => 'Deleted',
+                'last_name'   => 'User',
+                'avatar'      => null,
+                'phone'       => null,
+                'bio'         => null,
+            ], 'id = ?', [$user['id']]);
+
+            // Revoke all sessions
+            $this->db->update('refresh_tokens', ['revoked' => 1], 'user_id = ?', [$user['id']]);
+
+            // Disable 2FA records
+            $this->db->update('user_two_factor',
+                ['is_enabled' => 0],
+                'user_id = ?', [$user['id']]
+            );
+
+            $this->db->commit();
+        } catch (\Throwable $e) {
+            $this->db->rollback();
+            $this->logger->error('Account deletion failed', ['user' => $user['id'], 'error' => $e->getMessage()]);
+            Response::error('Account deletion failed. Please try again.');
+        }
+
+        $this->logger->info('User self-deleted account', ['user_id' => $user['id']]);
+
+        Response::success(null, 'Your account has been permanently deleted.');
     }
 }
